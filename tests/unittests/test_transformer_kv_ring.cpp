@@ -403,6 +403,130 @@ void test_batched_truncate() {
     check(rejected, "truncate rejects a cache whose retained rows are not a zero-based prefix");
 }
 
+void test_export_prefix() {
+    constexpr int64_t steps = 8;
+    constexpr int64_t elems = 4;
+    for (const ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        runtime::TransformerKVCacheOptions options;
+        options.allow_f16_storage = true;
+        TestTensors t = make_tensors(steps, elems, type);
+        runtime::TransformerKVCache cache = make_cache(t, steps, elems, options);
+        cache.import_state({6, {tagged_layer({0, 1, 2, 3, 4, 5}, elems)}});
+
+        const runtime::TransformerKVState prefix = cache.export_prefix(4);
+        check(prefix.current_end == 4, "prefix export ends at the prefix");
+        check(prefix.layers.size() == 1 && prefix.layers[0].valid_steps == 4, "prefix export carries its step count");
+        check(prefix.layers[0].key.size() == static_cast<size_t>(4 * elems) &&
+                  prefix.layers[0].value.size() == static_cast<size_t>(4 * elems),
+              "prefix export keeps only the leading rows");
+        for (int64_t row = 0; row < 4; ++row) {
+            check(row_position(prefix.layers[0].key, row, elems) == row, "prefix key row keeps its position");
+            check(row_position(prefix.layers[0].value, row, elems) == row, "prefix value row keeps its position");
+        }
+
+        // The copy re-imports into a fresh cache as a retained prefix.
+        TestTensors fresh = make_tensors(steps, elems, type);
+        runtime::TransformerKVCache restored = make_cache(fresh, steps, elems, options);
+        restored.import_state(prefix);
+        check(restored.valid_steps() == 4 && restored.current_end() == 4, "imported prefix is the whole valid state");
+        const runtime::TransformerKVState back = restored.export_state();
+        check(back.layers[0].key == prefix.layers[0].key && back.layers[0].value == prefix.layers[0].value,
+              "prefix survives the export/import round trip");
+        check(restored.export_prefix(0).layers[0].key.empty(), "empty prefix export carries no rows");
+        for (const int64_t bad : {int64_t{5}, int64_t{-1}}) {
+            bool threw = false;
+            try { (void)restored.export_prefix(bad); }
+            catch (const std::runtime_error &) { threw = true; }
+            check(threw, "prefix export beyond the valid state is rejected");
+        }
+    }
+    // Ring storage falls back to the chronological export: before a wrap the
+    // leading rows are still absolute positions [0, steps).
+    {
+        runtime::TransformerKVCacheOptions ring;
+        ring.ring_mode = true;
+        ring.ring_pinned_steps = 2;
+        TestTensors t = make_tensors(steps, elems);
+        runtime::TransformerKVCache cache = make_cache(t, steps, elems, ring);
+        cache.import_state({6, {tagged_layer({0, 1, 2, 3, 4, 5}, elems)}});
+        const runtime::TransformerKVState prefix = cache.export_prefix(3);
+        check(prefix.current_end == 3 && prefix.layers[0].valid_steps == 3, "ring prefix export keeps its bounds");
+        for (int64_t row = 0; row < 3; ++row) {
+            check(row_position(prefix.layers[0].key, row, elems) == row, "ring prefix row keeps its position");
+        }
+        // After a wrap the rows past the pinned prefix are no longer [0, steps).
+        cache.import_state({12, {tagged_layer({0, 1, 6, 7, 8, 9, 10, 11}, elems)}});
+        bool threw = false;
+        try { (void)cache.export_prefix(3); }
+        catch (const std::runtime_error &) { threw = true; }
+        check(threw, "prefix export past the pinned rows of a wrapped ring is rejected");
+    }
+    // Production layout: {1, steps, kv_heads, head_dim} F16 with values that
+    // only round-trip through the same F16 rounding, plus the partial import
+    // that writes just the prefix rows and clears the rest.
+    {
+        constexpr int64_t heads = 2;
+        constexpr int64_t dim = 4;
+        constexpr int64_t elems = heads * dim;
+        const auto layout = core::TensorShape::from_dims({1, steps, heads, dim});
+        const auto make_4d = [&](ggml_type type) {
+            TestTensors out;
+            ggml_init_params params{1024ull * 1024ull, nullptr, true};
+            out.ctx.reset(ggml_init(params));
+            ggml_tensor * k = ggml_new_tensor_4d(out.ctx.get(), type, dim, heads, steps, 1);
+            ggml_tensor * v = ggml_new_tensor_4d(out.ctx.get(), type, dim, heads, steps, 1);
+            out.buffer.reset(ggml_backend_alloc_ctx_tensors(out.ctx.get(), cpu_backend()));
+            out.keys = core::TensorValue{k, layout, type};
+            out.values = core::TensorValue{v, layout, type};
+            return out;
+        };
+        const auto rounded = [](float value) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(value)); };
+        runtime::TransformerKVState state;
+        state.current_end = 6;
+        state.layers.resize(1);
+        state.layers[0].valid_steps = 6;
+        for (int64_t row = 0; row < 6; ++row) {
+            for (int64_t i = 0; i < elems; ++i) {
+                state.layers[0].key.push_back(static_cast<float>(row) + 0.1F * static_cast<float>(i));
+                state.layers[0].value.push_back(static_cast<float>(row) - 0.3F * static_cast<float>(i));
+            }
+        }
+        runtime::TransformerKVCacheOptions options;
+        options.allow_f16_storage = true;
+        TestTensors t = make_4d(GGML_TYPE_F16);
+        runtime::TransformerKVCache cache(steps, elems, {t.keys}, {t.values}, options);
+        cache.import_state(state);
+        const runtime::TransformerKVState prefix = cache.export_prefix(4);
+        check(prefix.layers[0].key.size() == static_cast<size_t>(4 * elems), "4-D F16 prefix keeps its rows");
+        for (size_t i = 0; i < prefix.layers[0].key.size(); ++i) {
+            check(prefix.layers[0].key[i] == rounded(state.layers[0].key[i]), "4-D F16 prefix key row survives rounding");
+            check(prefix.layers[0].value[i] == rounded(state.layers[0].value[i]), "4-D F16 prefix value row survives rounding");
+        }
+        TestTensors fresh = make_4d(GGML_TYPE_F16);
+        runtime::TransformerKVCache restored(steps, elems, {fresh.keys}, {fresh.values}, options);
+        restored.import_state(prefix);
+        check(restored.valid_steps() == 4 && restored.current_end() == 4, "partial import sets the prefix as the valid state");
+        const std::vector<float> raw_keys = core::read_tensor_f16(fresh.keys.tensor);
+        const std::vector<float> raw_values = core::read_tensor_f16(fresh.values.tensor);
+        bool rows_ok = true;
+        bool tail_zero = true;
+        for (int64_t row = 0; row < steps; ++row) {
+            for (int64_t i = 0; i < elems; ++i) {
+                const size_t index = static_cast<size_t>(row * elems + i);
+                if (row < 4) {
+                    rows_ok = rows_ok && raw_keys[index] == rounded(state.layers[0].key[index]) &&
+                              raw_values[index] == rounded(state.layers[0].value[index]);
+                } else {
+                    tail_zero = tail_zero && raw_keys[index] == 0.0F && raw_values[index] == 0.0F;
+                }
+            }
+        }
+        check(rows_ok, "partial import writes exactly the prefix rows");
+        check(tail_zero, "partial import clears the unused rows");
+    }
+    std::cout << "export prefix done\n";
+}
+
 }  // namespace
 
 int main() {
@@ -415,6 +539,7 @@ int main() {
         test_bucketed_cache_steps();
         test_direct_import();
         test_batched_truncate();
+        test_export_prefix();
     } catch (const std::exception & e) {
         std::cerr << "ERROR: " << e.what() << "\n";
         return 1;

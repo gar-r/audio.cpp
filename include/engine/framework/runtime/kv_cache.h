@@ -90,6 +90,9 @@ public:
         int64_t steps);
     void clear_on_backend();
     TransformerKVState export_state() const;
+    // Like export_state, but only rows [0, steps): a prefix that import_state
+    // or import_prefix can restore later without re-prefilling it.
+    TransformerKVState export_prefix(int64_t steps) const;
 
     void advance_after_direct_append(int64_t steps);
     void retain_prefix(int64_t prefix_steps);
@@ -112,6 +115,9 @@ private:
         std::vector<float> import_key_scratch;
         std::vector<float> import_value_scratch;
     };
+
+    // Both tensors of a layer are dense: rows can be read and written in place.
+    bool is_dense_layer(size_t layer) const;
 
     int64_t cache_steps_ = 0;
     int64_t step_elems_ = 0;

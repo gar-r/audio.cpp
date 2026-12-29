@@ -214,6 +214,14 @@
         "default": 1
       },
       {
+        "name": "reference_kv_cache_slots",
+        "type": "int",
+        "description": "Reference prompts whose AR prompt-KV prefix is kept for reuse (LRU); 1 only reuses the prefix still in the AR cache, zero disables reuse.",
+        "required": false,
+        "min": 0,
+        "default": 1
+      },
+      {
         "name": "attention",
         "type": "enum",
         "description": "Attention lowering preference.",

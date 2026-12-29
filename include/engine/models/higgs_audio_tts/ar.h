@@ -119,6 +119,7 @@ public:
     void import_state(const runtime::TransformerKVState & state);
     void copy_from(const HiggsQwen3KVCache & source);
     runtime::TransformerKVState export_state() const;
+    runtime::TransformerKVState export_prefix(int64_t steps) const;
     void advance_after_direct_append(int64_t steps);
     const core::TensorValue & key_tensor(size_t layer) const;
     const core::TensorValue & value_tensor(size_t layer) const;

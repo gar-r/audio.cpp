@@ -75,6 +75,73 @@ std::vector<float> read_cache_tensor(const core::TensorValue & tensor, const Tra
     throw std::runtime_error("TransformerKVCache requires f32 cache tensors");
 }
 
+// First `elems` leading elements of a dense contiguous cache tensor.
+std::vector<float> read_cache_tensor_prefix(
+    const core::TensorValue & tensor,
+    const TransformerKVCacheOptions & options,
+    int64_t elems) {
+    validate_cache_tensor(tensor, options);
+    if (!ggml_is_contiguous(tensor.tensor)) {
+        throw std::runtime_error("TransformerKVCache prefix read requires contiguous cache tensors");
+    }
+    const size_t count = static_cast<size_t>(elems);
+    std::vector<float> values(count);
+    if (count == 0) {
+        return values;
+    }
+    if (tensor.type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(tensor.tensor, values.data(), 0, count * sizeof(float));
+        return values;
+    }
+    if (options.allow_f16_storage && tensor.type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> raw(count);
+        ggml_backend_tensor_get(tensor.tensor, raw.data(), 0, count * sizeof(ggml_fp16_t));
+        ggml_fp16_to_fp32_row(raw.data(), values.data(), elems);
+        return values;
+    }
+    if (options.allow_bf16_storage && tensor.type == GGML_TYPE_BF16) {
+        std::vector<ggml_bf16_t> raw(count);
+        ggml_backend_tensor_get(tensor.tensor, raw.data(), 0, count * sizeof(ggml_bf16_t));
+        ggml_bf16_to_fp32_row(raw.data(), values.data(), elems);
+        return values;
+    }
+    throw std::runtime_error("TransformerKVCache requires f32 cache tensors");
+}
+
+// Write the leading F32 rows to a dense contiguous cache tensor and clear the
+// remaining rows. Same end state as a full write of the zero-padded scratch,
+// without converting and uploading the whole capacity.
+void write_cache_tensor_prefix(
+    core::TensorValue & tensor,
+    const std::vector<float> & values,
+    const TransformerKVCacheOptions & options) {
+    validate_cache_tensor(tensor, options);
+    if (!ggml_is_contiguous(tensor.tensor)) {
+        throw std::runtime_error("TransformerKVCache prefix write requires contiguous cache tensors");
+    }
+    const size_t prefix_bytes = values.size() * ggml_type_size(tensor.type) / ggml_blck_size(tensor.type);
+    const size_t total_bytes = ggml_nbytes(tensor.tensor);
+    if (prefix_bytes > total_bytes) {
+        throw std::runtime_error("TransformerKVCache prefix write exceeds the cache tensor");
+    }
+    if (prefix_bytes > 0) {
+        if (tensor.type == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(tensor.tensor, values.data(), 0, prefix_bytes);
+        } else if (tensor.type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> raw(values.size());
+            ggml_fp32_to_fp16_row(values.data(), raw.data(), static_cast<int64_t>(values.size()));
+            ggml_backend_tensor_set(tensor.tensor, raw.data(), 0, prefix_bytes);
+        } else {
+            std::vector<ggml_bf16_t> raw(values.size());
+            ggml_fp32_to_bf16_row(values.data(), raw.data(), static_cast<int64_t>(values.size()));
+            ggml_backend_tensor_set(tensor.tensor, raw.data(), 0, prefix_bytes);
+        }
+    }
+    if (total_bytes > prefix_bytes) {
+        ggml_backend_tensor_memset(tensor.tensor, 0, prefix_bytes, total_bytes - prefix_bytes);
+    }
+}
+
 }  // namespace
 
 TransformerKVCache::TransformerKVCache(
@@ -182,6 +249,13 @@ void TransformerKVCache::import_state(const TransformerKVState & state) {
             }
             continue;
         }
+        if (!options_.ring_mode && is_dense_layer(layer)) {
+            // A partial state (e.g. a restored prompt prefix) only needs its rows
+            // written and the rest cleared: no cache-sized host staging.
+            write_cache_tensor_prefix(cache.key_tensor, source.key, options_);
+            write_cache_tensor_prefix(cache.value_tensor, source.value, options_);
+            continue;
+        }
         if (cache_steps_ > 0) {
             const size_t cache_elems = static_cast<size_t>(cache_steps_ * step_elems_);
             cache.import_key_scratch.resize(cache_elems);
@@ -270,6 +344,51 @@ TransformerKVState TransformerKVCache::export_state() const {
         }
     }
     return state;
+}
+
+TransformerKVState TransformerKVCache::export_prefix(int64_t steps) const {
+    if (steps < 0 || steps > valid_steps_) {
+        throw std::runtime_error("TransformerKVCache prefix export exceeds current state");
+    }
+    if (options_.ring_mode && current_end_ != valid_steps_ && steps > options_.ring_pinned_steps) {
+        // Once the ring has wrapped, rows past the pinned prefix are no longer
+        // positions [0, steps) and cannot be re-imported as a prefix.
+        throw std::runtime_error("TransformerKVCache prefix export needs unwrapped ring storage");
+    }
+    const size_t keep_elems = static_cast<size_t>(steps * step_elems_);
+    bool dense = !options_.ring_mode;
+    for (size_t layer = 0; dense && layer < layers_.size(); ++layer) {
+        dense = is_dense_layer(layer);
+    }
+    if (!dense) {
+        // Ring storage keeps the chronological export's ordering.
+        auto state = export_state();
+        state.current_end = steps;
+        for (auto & layer : state.layers) {
+            layer.key.resize(keep_elems);
+            layer.value.resize(keep_elems);
+            layer.valid_steps = steps;
+        }
+        return state;
+    }
+    TransformerKVState state;
+    state.current_end = steps;
+    state.layers.resize(layers_.size());
+    for (size_t layer = 0; layer < layers_.size(); ++layer) {
+        auto & out = state.layers[layer];
+        out.valid_steps = steps;
+        if (keep_elems == 0) {
+            continue;
+        }
+        out.key = read_cache_tensor_prefix(layers_[layer].key_tensor, options_, steps * step_elems_);
+        out.value = read_cache_tensor_prefix(layers_[layer].value_tensor, options_, steps * step_elems_);
+    }
+    return state;
+}
+
+bool TransformerKVCache::is_dense_layer(size_t layer) const {
+    return ggml_is_contiguous(layers_[layer].key_tensor.tensor) &&
+           ggml_is_contiguous(layers_[layer].value_tensor.tensor);
 }
 
 int64_t TransformerKVCache::slot_for_position(int64_t position) const {

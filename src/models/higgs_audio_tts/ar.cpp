@@ -529,6 +529,10 @@ struct HiggsQwen3KVCache::Impl {
         return cache.export_state();
     }
 
+    runtime::TransformerKVState export_prefix(int64_t steps) const {
+        return cache.export_prefix(steps);
+    }
+
     void advance_after_direct_append(int64_t steps) {
         cache.advance_after_direct_append(steps);
     }
@@ -615,6 +619,10 @@ void HiggsQwen3KVCache::copy_from(const HiggsQwen3KVCache & source) {
 
 runtime::TransformerKVState HiggsQwen3KVCache::export_state() const {
     return impl_->export_state();
+}
+
+runtime::TransformerKVState HiggsQwen3KVCache::export_prefix(int64_t steps) const {
+    return impl_->export_prefix(steps);
 }
 
 void HiggsQwen3KVCache::advance_after_direct_append(int64_t steps) {

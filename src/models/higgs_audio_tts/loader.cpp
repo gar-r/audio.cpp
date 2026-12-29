@@ -64,6 +64,7 @@ runtime::ModelCliInterface cli(const HiggsAssets &) {
         {"higgs_audio_tts.codec_decode_graph_arena_mb", "n", "Codec decode graph arena size.", false, "32", "1"},
         {"higgs_audio_tts.codec_encode_graph_arena_mb", "n", "Codec encode graph arena size.", false, "32", "1"},
         {"higgs_audio_tts.reference_cache_slots", "n", "Encoded reference-audio cache slots; default 1.", false, "1", "0"},
+        {"higgs_audio_tts.reference_kv_cache_slots", "n", "Reference prompts whose AR prompt-KV prefix is kept for reuse (LRU); 1 only reuses the prefix still in the AR cache, 0 disables reuse.", false, "1", "0"},
         {"higgs_audio_tts.attention", "auto|flash|eager", "Attention lowering; auto probes the backend and falls back to eager on GPUs without a flash kernel (e.g. sm70); default auto.", false, "auto"},
     };
     return out;

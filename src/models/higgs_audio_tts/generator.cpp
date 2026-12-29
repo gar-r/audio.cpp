@@ -135,7 +135,8 @@ HiggsGenerator::HiggsGenerator(std::shared_ptr<const HiggsAssets> assets,
                                std::shared_ptr<HiggsQwen3ARRuntime> ar,
                                std::shared_ptr<HiggsCodecRuntime> codec,
                                size_t ar_decode_graph_arena_bytes,
-                               bool reuse_reference_kv)
+                               bool reuse_reference_kv,
+                               size_t reference_kv_cache_slots)
     : assets_([&]() {
           if (assets == nullptr) {
               throw std::runtime_error("Higgs TTS generator requires assets");
@@ -156,7 +157,8 @@ HiggsGenerator::HiggsGenerator(std::shared_ptr<const HiggsAssets> assets,
       }()),
       tokenizer_(assets_),
       ar_decode_graph_arena_bytes_(ar_decode_graph_arena_bytes),
-      reuse_reference_kv_(reuse_reference_kv) {
+      reuse_reference_kv_(reuse_reference_kv),
+      reference_prefix_slots_(reference_kv_cache_slots) {
     if (ar_decode_graph_arena_bytes_ == 0) {
         throw std::runtime_error("Higgs TTS generator graph arena bytes must be non-zero");
     }
@@ -235,34 +237,8 @@ void HiggsGenerator::prepare(const HiggsGenerationRequest & request) {
     if (prompt_steps + request.options.max_tokens > config.text.max_position_embeddings) {
         throw std::runtime_error("Higgs TTS generation exceeds text model max_position_embeddings");
     }
-    if (has_reference && prepared.prefix_steps > 0) {
-        ReferencePrefixCache cache;
-        cache.reference_text = request.reference_text;
-        cache.reference_codes = request.reference_codes;
-        cache.reference_frames = request.reference_frames;
-        cache.reference_codebooks = request.reference_codebooks;
-        cache.delayed_reference_codes = std::move(delayed_reference_codes);
-        cache.delayed_reference_frames = delayed_reference_frames;
-        cache.prefix_steps = prepared.prefix_steps;
-        cache.prefix_tokens.assign(prepared.prompt.token_ids.begin(),
-                                   prepared.prompt.token_ids.begin() +
-                                       static_cast<ptrdiff_t>(prepared.prefix_steps));
-        const bool same_reference =
-            reference_prefix_cache_.has_value() &&
-            reference_prefix_cache_->reference_text == cache.reference_text &&
-            reference_prefix_cache_->reference_codes == cache.reference_codes &&
-            reference_prefix_cache_->reference_frames == cache.reference_frames &&
-            reference_prefix_cache_->reference_codebooks == cache.reference_codebooks &&
-            reference_prefix_cache_->prefix_steps == cache.prefix_steps &&
-            reference_prefix_cache_->prefix_tokens == cache.prefix_tokens;
-        reference_prefix_cache_ = std::move(cache);
-        if (!same_reference) {
-            reference_kv_ready_ = false;
-        }
-    } else {
-        reference_prefix_cache_.reset();
-        reference_kv_ready_ = false;
-    }
+    // Reference-prefix KV reuse is resolved per generate() call from the
+    // request itself; nothing to prime here beyond validation.
 }
 
 HiggsGenerationResult HiggsGenerator::generate(
@@ -279,8 +255,10 @@ HiggsGenerationResult HiggsGenerator::generate(
         if (retry_request.options.seed.has_value()) {
             *retry_request.options.seed += 1;
         }
-        // The failed attempt may have used cached suffix prefill.
-        reference_kv_ready_ = false;
+        // The failed attempt may have used cached suffix prefill: make the
+        // retry recompute the full prompt KV instead of reusing a prefix.
+        live_reference_prefix_.reset();
+        suppress_reference_kv_reuse_ = true;
         engine::debug::trace_log_scalar("higgs_audio_tts.generator.retry_on_token_limit", true);
         return generate_once(retry_request, nullptr);
     }
@@ -332,19 +310,24 @@ HiggsGenerationResult HiggsGenerator::generate_once(
                                      request.reference_codes);
     }
 
+    // The retry flag applies to exactly one attempt.
+    const bool reuse_reference_kv =
+        reuse_reference_kv_ && !std::exchange(suppress_reference_kv_reuse_, false);
+
+    ReferenceKey reference_key;
+    ReferencePrefixSlot * matching_reference_slot = nullptr;
     std::vector<int32_t> delayed_reference_codes_storage;
     const std::vector<int32_t> * delayed_reference_codes = &delayed_reference_codes_storage;
     int64_t delayed_reference_frames = 0;
-    const ReferencePrefixCache * matching_reference_cache = nullptr;
     if (has_reference) {
-        if (reference_prefix_cache_.has_value() &&
-            reference_prefix_cache_->reference_text == request.reference_text &&
-            reference_prefix_cache_->reference_frames == request.reference_frames &&
-            reference_prefix_cache_->reference_codebooks == request.reference_codebooks &&
-            reference_prefix_cache_->reference_codes == request.reference_codes) {
-            matching_reference_cache = &*reference_prefix_cache_;
-            delayed_reference_codes = &matching_reference_cache->delayed_reference_codes;
-            delayed_reference_frames = matching_reference_cache->delayed_reference_frames;
+        reference_key.reference_text = request.reference_text;
+        reference_key.reference_codes = request.reference_codes;
+        reference_key.reference_frames = request.reference_frames;
+        reference_key.reference_codebooks = request.reference_codebooks;
+        matching_reference_slot = reuse_reference_kv_ ? reference_prefix_slots_.find(reference_key) : nullptr;
+        if (matching_reference_slot != nullptr) {
+            delayed_reference_codes = &matching_reference_slot->delayed_reference_codes;
+            delayed_reference_frames = matching_reference_slot->delayed_reference_frames;
         } else {
             delayed_reference_codes_storage = apply_higgs_delay_pattern(
                 request.reference_codes, request.reference_frames, request.reference_codebooks);
@@ -395,13 +378,23 @@ HiggsGenerationResult HiggsGenerator::generate_once(
     }
 
     const auto prefill_start = Clock::now();
-    const bool reference_cache_hit =
-        has_reference && prepared.prefix_steps > 0 && matching_reference_cache != nullptr &&
-        matching_reference_cache->prefix_steps == prepared.prefix_steps &&
-        static_cast<int64_t>(matching_reference_cache->prefix_tokens.size()) == prepared.prefix_steps &&
-        std::equal(matching_reference_cache->prefix_tokens.begin(),
-                   matching_reference_cache->prefix_tokens.end(),
-                   prepared.prompt.token_ids.begin());
+    // A prefix is reusable only if it is exactly this prompt's prefix. The AR
+    // cache may still hold it (live), or a saved copy of it may exist.
+    const auto prefix_tokens_match = [&prepared](const std::vector<int32_t> & prefix_tokens) {
+        return static_cast<int64_t>(prefix_tokens.size()) == prepared.prefix_steps &&
+               std::equal(prefix_tokens.begin(), prefix_tokens.end(), prepared.prompt.token_ids.begin());
+    };
+    const bool live_prefix_match =
+        reuse_reference_kv && has_reference && prepared.prefix_steps > 0 &&
+        live_reference_prefix_.has_value() &&
+        ReferenceKeyEqual{}(live_reference_prefix_->key, reference_key) &&
+        live_reference_prefix_->prefix_steps == prepared.prefix_steps &&
+        prefix_tokens_match(live_reference_prefix_->prefix_tokens);
+    const bool saved_prefix_match =
+        matching_reference_slot != nullptr && prepared.prefix_steps > 0 &&
+        matching_reference_slot->prefix_steps == prepared.prefix_steps &&
+        prefix_tokens_match(matching_reference_slot->prefix_tokens);
+    const bool reference_cache_hit = live_prefix_match || (reuse_reference_kv && saved_prefix_match);
     engine::debug::trace_log_scalar("higgs_audio_tts.generator.reference_prefix_cache_hit", reference_cache_hit);
     engine::debug::trace_log_scalar("higgs_audio_tts.generator.reference_prefix_steps", prepared.prefix_steps);
     const int64_t max_cache_steps = prompt_steps + request.options.max_tokens;
@@ -410,20 +403,34 @@ HiggsGenerationResult HiggsGenerator::generate_once(
     const bool cache_rebuild =
         ar_kv_cache_ == nullptr || !ar_kv_cache_->can_run(*ar_, initial_cache_steps) ||
         ar_kv_cache_->cache_steps() != initial_cache_steps;
-    const bool reference_kv_cache_hit =
-        !cache_rebuild && reference_cache_hit && reference_kv_ready_ &&
-        ar_kv_cache_->valid_steps() >= prepared.prefix_steps;
-    reference_kv_ready_ = false;
+    // The AR cache still holds this reference's prefix at rows [0, prefix_steps).
+    const bool live_reference_kv =
+        !cache_rebuild && live_prefix_match && ar_kv_cache_->valid_steps() >= prepared.prefix_steps;
+    // Otherwise a saved copy can be imported into the (possibly rebuilt) cache.
+    const bool restorable_reference_kv =
+        reuse_reference_kv && saved_prefix_match && !live_reference_kv &&
+        matching_reference_slot->prefix_kv.current_end == prepared.prefix_steps;
+    const bool reference_kv_cache_hit = live_reference_kv || restorable_reference_kv;
+    live_reference_prefix_.reset();
     if (cache_rebuild) {
         replace_kv_cache(initial_cache_steps, false);
     }
-    const int64_t prefill_start_step = reference_kv_cache_hit ? prepared.prefix_steps : 0;
-    if (reference_kv_cache_hit) {
+    int64_t prefill_start_step = 0;
+    if (live_reference_kv) {
+        prefill_start_step = prepared.prefix_steps;
         ar_kv_cache_->retain_prefix(prefill_start_step);
+    } else if (restorable_reference_kv) {
+        const auto restore_start = Clock::now();
+        prefill_start_step = prepared.prefix_steps;
+        ar_kv_cache_->import_state(matching_reference_slot->prefix_kv);
+        engine::debug::timing_log_scalar("higgs_audio_tts.generator.reference_kv_restore_ms",
+                                         engine::debug::elapsed_ms(restore_start, Clock::now()));
     } else {
         ar_kv_cache_->reset();
     }
     engine::debug::trace_log_scalar("higgs_audio_tts.generator.reference_kv_cache_hit", reference_kv_cache_hit);
+    engine::debug::trace_log_scalar("higgs_audio_tts.generator.reference_kv_cache_live", live_reference_kv);
+    engine::debug::trace_log_scalar("higgs_audio_tts.generator.reference_kv_cache_restored", restorable_reference_kv);
     engine::debug::trace_log_scalar("higgs_audio_tts.generator.prefill_start_step", prefill_start_step);
     engine::debug::trace_log_scalar("higgs_audio_tts.generator.prefill_run_steps", prompt_steps - prefill_start_step);
     engine::debug::trace_log_scalar("higgs_audio_tts.generator.kv_cache_steps", initial_cache_steps);
@@ -445,7 +452,37 @@ HiggsGenerationResult HiggsGenerator::generate_once(
     if (!prefill_output.wrote_cache) {
         decode_graph_->import_prefill_state(prefill_output.kv_state);
     }
-    reference_kv_ready_ = reuse_reference_kv_ && reference_cache_hit;
+    if (reuse_reference_kv_ && keep_reference_prefix_copies() && has_reference && prepared.prefix_steps > 0 &&
+        !saved_prefix_match && ar_kv_cache_->valid_steps() >= prepared.prefix_steps) {
+        // The reference's rows are in the cache (directly or via the prefill
+        // state import) and no current copy exists yet: keep one for later
+        // requests that come back to this reference after another one was served.
+        const auto save_start = Clock::now();
+        ReferencePrefixSlot saved;
+        saved.delayed_reference_codes = *delayed_reference_codes;
+        saved.delayed_reference_frames = delayed_reference_frames;
+        saved.prefix_tokens.assign(
+            prepared.prompt.token_ids.begin(),
+            prepared.prompt.token_ids.begin() + static_cast<ptrdiff_t>(prepared.prefix_steps));
+        saved.prefix_steps = prepared.prefix_steps;
+        saved.prefix_kv = ar_kv_cache_->export_prefix(prepared.prefix_steps);
+        reference_prefix_slots_.put(reference_key, std::move(saved));
+        engine::debug::timing_log_scalar("higgs_audio_tts.generator.reference_kv_save_ms",
+                                         engine::debug::elapsed_ms(save_start, Clock::now()));
+    }
+    engine::debug::trace_log_scalar("higgs_audio_tts.generator.reference_kv_slots",
+                                    static_cast<int64_t>(reference_prefix_slots_.size()));
+    // After any successful prefill the cache holds this reference's prefix,
+    // retry attempts included.
+    if (reuse_reference_kv_ && has_reference && prepared.prefix_steps > 0) {
+        live_reference_prefix_ = LiveReferencePrefix{
+            reference_key,
+            std::vector<int32_t>(
+                prepared.prompt.token_ids.begin(),
+                prepared.prompt.token_ids.begin() + static_cast<ptrdiff_t>(prepared.prefix_steps)),
+            prepared.prefix_steps,
+        };
+    }
     HiggsARDecodeOutput prefill = std::move(prefill_output.output);
     engine::debug::timing_log_scalar("higgs_audio_tts.generator.prefill_ms",
                                      engine::debug::elapsed_ms(prefill_start, Clock::now()));
@@ -522,9 +559,10 @@ HiggsGenerationResult HiggsGenerator::generate_once(
                 throw std::runtime_error("Higgs TTS AR cache cannot grow");
             }
             // A failed state import can leave the grown cache partially populated.
-            const bool reference_kv_ready = std::exchange(reference_kv_ready_, false);
+            auto live_reference = std::move(live_reference_prefix_);
+            live_reference_prefix_.reset();
             replace_kv_cache(grown_cache_steps, true);
-            reference_kv_ready_ = reference_kv_ready;
+            live_reference_prefix_ = std::move(live_reference);
             engine::debug::trace_log_scalar("higgs_audio_tts.generator.kv_cache_grown_steps", grown_cache_steps);
             if (decode_graph_ == nullptr) {
                 decode_graph_ = std::make_unique<HiggsQwen3DecodeGraph>(

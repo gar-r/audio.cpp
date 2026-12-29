@@ -23,6 +23,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr int64_t kDefaultTextChunkSize = 1024;
 constexpr int64_t kDefaultReferenceCacheSlots = 1;
+constexpr int64_t kDefaultReferenceKVCacheSlots = 1;
 
 void validate_matmul_weight_storage(assets::TensorStorageType storage_type, const char * option_name) {
     if (storage_type == assets::TensorStorageType::Native ||
@@ -83,6 +84,20 @@ std::size_t resolve_reference_cache_slots(const runtime::SessionOptions & option
         throw std::runtime_error("higgs_audio_tts.reference_cache_slots is too large");
     }
     return static_cast<std::size_t>(slots);
+}
+
+int64_t resolve_reference_kv_cache_slots(const runtime::SessionOptions & options) {
+    const int64_t slots = runtime::parse_i64_option(
+        options.options,
+        {"higgs_audio_tts.reference_kv_cache_slots", "reference_kv_cache_slots"})
+        .value_or(kDefaultReferenceKVCacheSlots);
+    if (slots < 0) {
+        throw std::runtime_error("higgs_audio_tts.reference_kv_cache_slots must be non-negative");
+    }
+    if (static_cast<std::uint64_t>(slots) > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+        throw std::runtime_error("higgs_audio_tts.reference_kv_cache_slots is too large");
+    }
+    return slots;
 }
 
 const runtime::AudioBuffer * find_reference_audio(const runtime::TaskRequest & request) {
@@ -200,6 +215,7 @@ HiggsTTSSession::HiggsTTSSession(
             key != "higgs_audio_tts.codec_decode_graph_arena_mb" &&
             key != "higgs_audio_tts.codec_encode_graph_arena_mb" &&
             key != "higgs_audio_tts.reference_cache_slots" &&
+            key != "higgs_audio_tts.reference_kv_cache_slots" &&
             key != "higgs_audio_tts.attention" &&
             key != "higgs_audio_tts.reference_prefill_mode" &&
             key != "higgs_audio_tts.weight_type" &&
@@ -231,12 +247,15 @@ HiggsTTSSession::HiggsTTSSession(
         codec_decode_graph_arena_bytes_,
         codec_encode_graph_arena_bytes_,
         codec_weight_storage_type_);
+    const int64_t reference_kv_cache_slots = resolve_reference_kv_cache_slots(options);
+    engine::debug::trace_log_scalar("higgs_audio_tts.reference_kv_cache_slots", reference_kv_cache_slots);
     generator_ = std::make_unique<HiggsGenerator>(
         assets_,
         ar_,
         codec_,
         ar_decode_graph_arena_bytes_,
-        reference_prefill_mode != "full");
+        reference_prefill_mode != "full" && reference_kv_cache_slots > 0,
+        static_cast<std::size_t>(reference_kv_cache_slots));
 }
 
 std::string HiggsTTSSession::family() const {

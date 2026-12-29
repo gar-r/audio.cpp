@@ -127,4 +127,16 @@ The mode is fixed for the session and applies to offline and streaming generatio
 | `higgs_audio_tts.codec_decode_graph_arena_mb` | integer MiB >= 1 | `32` | Codec decode graph arena size. |
 | `higgs_audio_tts.codec_encode_graph_arena_mb` | integer MiB >= 1 | `32` | Reference-audio codec encode graph arena size. |
 | `higgs_audio_tts.reference_cache_slots` | integer >= 0 | `1` | Encoded reference-audio cache slots; `0` disables reuse. |
+| `higgs_audio_tts.reference_kv_cache_slots` | integer >= 0 | `1` | Number of reference prompts whose AR prompt-KV prefix is kept for reuse (LRU). `1` only reuses the prefix still in the AR cache; higher values also skip the reference prefill when requests alternate between references. `0` recomputes the prompt KV for every chunk. |
 | `higgs_audio_tts.attention` | `auto`, `flash`, `eager` | `auto` | Attention kernel. `auto` uses flash except on Volta/Turing GPUs (e.g. V100), where it falls back to eager to avoid missing MMA kernels. |
+
+Requests that reuse a reference prompt skip most of its prefill. By default only the
+reference still sitting in the AR cache is reused (no copy is kept), so a request
+that switches to another voice and back pays the full reference prefill again.
+Raise `reference_kv_cache_slots` to keep the prompt-KV prefix of several references
+(e.g. `2` for a narrator voice alternating with a character voice). Each miss then
+also saves a host copy of its prefix, in proportion to the reference length (about
+8 MB per second of reference audio for the 4B model); a later request for that
+reference imports the copy instead of re-prefilling it, including after the KV
+cache capacity changed. `audio_input` requests reuse the same way as `voice_ref`
+requests. `reference_prefill_mode: full` disables the reuse.
